@@ -1,0 +1,83 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# GitLab Dependency Scanning, kept for SCA only: its CycloneDX output has no
+# dependency edges rooted at this project, so the `sbom` job below
+# (scripts/generate_sbom.sh) produces the authoritative SBOM.
+include:
+  - template: Jobs/Dependency-Scanning.v2.gitlab-ci.yml
+
+stages:
+  - lint
+  - test
+  - sbom
+
+variables:
+  UV_CACHE_DIR: "$CI_PROJECT_DIR/.cache/uv"
+
+# Keyed by lockfile so branches don't share one pull-push cache entry (a
+# pipeline that poisons its venv would otherwise poison every other branch's
+# cache too), and scoped to the wheel cache only, not .venv/ — each job builds
+# its own fresh venv from the lockfile via `uv sync --frozen` below.
+cache:
+  key:
+    files:
+      - uv.lock
+  paths:
+    - .cache/uv
+
+.python-base:
+  # Pinned to an exact patch version + digest, not the mutable `3.12` tag.
+  image: public.ecr.aws/docker/library/python:3.12.16@sha256:9dd21fafb95870b99f9faa703a947d08feeb673048ad556e92ce503d0c086a95
+  before_script:
+    - python --version
+    # Pinned to match the Dockerfile's `pip install --no-cache-dir uv==0.12.5`
+    # — uv is executed in the very next step, so a floating version here is a
+    # fetch-and-execute surface (CWE-829/CWE-1357).
+    - pip install uv==0.12.5
+    - uv sync --frozen
+
+# Single lint job. `pre-commit run -a` runs every static check in one command:
+# ruff (lint + format), mypy, bandit (SAST), detect-secrets (secret scan),
+# checkov (IaC), pip-audit (SCA/dependency-vulnerability), and the pip-licenses
+# copyleft gate. Configured in .pre-commit-config.yaml.
+lint:
+  extends: .python-base
+  stage: lint
+  script:
+    - echo "Running all linters via pre-commit..."
+    - uv run pre-commit run -a --show-diff-on-failure
+
+test:
+  extends: .python-base
+  stage: test
+  script:
+    - echo "Running tests..."
+    # Run tests, excluding integration tests that require Secure AI Foundations repo cache
+    - uv run pytest tests/ -v --junitxml=test-results.xml --cov=app --cov=ingestion --cov-report=html --cov-report=term -m "not integration"
+  coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
+  artifacts:
+    when: always
+    reports:
+      junit: test-results.xml
+    paths:
+      - htmlcov/
+      - test-results.xml
+    expire_in: 1 week
+
+# Build-time, verifiably-complete CycloneDX SBOM. Rooted at this
+# project's own component with every production + transitive dependency
+# reachable from it (the script hard-fails otherwise); see
+# scripts/generate_sbom.sh for why this exists alongside Dependency Scanning.
+sbom:
+  extends: .python-base
+  stage: sbom
+  script:
+    - ./scripts/generate_sbom.sh artifacts/sbom/cyclonedx-sbom.json
+  artifacts:
+    when: always
+    reports:
+      cyclonedx: artifacts/sbom/cyclonedx-sbom.json
+    paths:
+      - artifacts/sbom/cyclonedx-sbom.json
+    expire_in: 1 week

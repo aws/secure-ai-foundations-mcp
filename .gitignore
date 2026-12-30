@@ -1,0 +1,95 @@
+# Ignore the `build/` directory in the package root.
+/build
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv
+venv/
+ENV/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Kiro
+.kiro/specs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Linting
+.mypy_cache/
+.ruff_cache/
+
+# npm
+.npmrc
+
+# Logs
+*.log
+logs/
+
+# Generated files
+registry_data/*.json
+.cache/registry_data/*.json
+outputs/
+generated_config/
+*.pdf
+
+# Environment
+.env
+.env.local
+
+# Temporary
+tmp/
+temp/
+*.tmp
+
+# Cache
+.cache/
+test_output
+.hypothesis
+.mdaa_working
+.mdaa_working/*
+.config-workspace/*
+.config-workspace
+
+# Build output
+/build
+
+# Local security-scan output
+.security-scan/
+
+# CI-generated security scan artifacts (SBOM, dependency-scan reports). Their hash
+# digests trip detect-secrets high-entropy heuristics; never commit them.
+artifacts/

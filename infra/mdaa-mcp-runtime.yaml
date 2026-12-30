@@ -1,0 +1,76 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+agentRuntimeName: "{{org}}-mdaa-mcp-server"
+description: "Secure AI Foundations MCP Server - provides Secure AI Foundations tools via Model Context Protocol"
+
+# Own the account/region X-Ray Transaction Search Config here. It is an
+# account-wide singleton; this stack now creates it (the previous owner,
+# the infra-dev-mdaa-mcp-server stack, was deleted). Keep this true so unified
+# tracing keeps working; flip back to false only if another stack owns it.
+enableTransactionSearch: true
+
+agentRuntimeArtifact:
+  containerConfiguration:
+    codePath: '{{context:docker_context_path}}'
+
+protocolConfiguration: 'MCP'
+
+environmentVariables:
+  ENVIRONMENT: dev
+  LOG_LEVEL: INFO
+  MCP_PORT: "8000"
+  MCP_MODE: "streamable_http"
+  # Opt the container into a non-loopback bind. AgentCore routes to the
+  # container over a routable interface and enforces Cognito JWT + VPC isolation in
+  # front of it, so exposure is safe HERE. The image default is loopback-only; these
+  # env vars are what make 0.0.0.0 binding happen, so the same image run off-AgentCore
+  # stays fail-closed (loopback) instead of exposing MCP tools unauthenticated.
+  MDAA_HTTP_HOST: "0.0.0.0"
+  MDAA_ALLOW_NON_LOCAL_HTTP: "true"
+  UNIFIED_TRACES_DESTINATION_ENABLED: "true"
+  # Bedrock model for GenAI analysis. `make deploy` exports MDAA_LLM_MODEL
+  # (default: the us. cross-region inference profile below, which may process
+  # requests in ANY US region, so using it needs explicit data-residency sign-off;
+  # see docs/genai-security-controls.md). For strict in-Region processing run
+  #   make deploy MDAA_LLM_MODEL=anthropic.claude-sonnet-4-6
+  # (an in-Region model id with no us./eu./apac./global. prefix). Ensure the model
+  # is enabled in this account's Bedrock console and that the runtime role's
+  # bedrock:InvokeModel scope covers it.
+  MDAA_LLM_MODEL: "{{env_var:MDAA_LLM_MODEL}}"
+  # per-caller rate limiting keys on the verified JWT subject. Values come from
+  # the `context:` block in infra/mdaa.yaml; leave them empty on the first deploy (the
+  # Cognito pool does not exist yet) and the limiter falls back to per-IP. After the
+  # first deploy run `make jwt-context`, paste the output into mdaa.yaml, redeploy.
+  MDAA_JWT_ISSUER: "{{context:jwt_issuer}}"
+  MDAA_JWT_JWKS_URL: "{{context:jwt_jwks_url}}"
+  MDAA_JWT_AUDIENCE: "{{context:jwt_audience}}"
+  # Bedrock Guardrail (profanity/content/PII/denied-topics) applied to every
+  # model call. Resolved via SSM dynamic reference from infra/bedrock-
+  # guardrail.yaml's published parameters rather than a manual
+  # copy/paste: deploying this stack before that one now fails closed (SSM
+  # parameter not found) instead of silently running without a guardrail.
+  # `make deploy` deploys bedrock-guardrail.yaml first for exactly this reason.
+  MDAA_BEDROCK_GUARDRAIL_ID: "{{resolve:ssm:/mdaa-mcp/bedrock-guardrail-id}}"
+  MDAA_BEDROCK_GUARDRAIL_VERSION: "{{resolve:ssm:/mdaa-mcp/bedrock-guardrail-version}}"
+
+# VPC configuration for secure deployment
+networkConfiguration:
+  securityGroups:
+    - "{{context:security_group_id}}"
+  subnets:
+    - "{{context:subnet_id_1}}"
+    - "{{context:subnet_id_2}}"
+
+# Managed Cognito JWT auth (mfa required: TOTP); delete block for IAM SigV4.
+authorizerConfiguration:
+  customJwtAuthorizer:
+    cognito:
+      idTokenValidityMinutes: 15
+      mfa: required
+      removalPolicy: retain
+
+# Runtime endpoint for MCP server access
+runtimeEndpoint:
+  name: mdaa_mcp_server_endpoint
+  description: "Secure AI Foundations MCP Server endpoint for IDE integration"

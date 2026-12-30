@@ -1,0 +1,110 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: c4a0b883114b00d8d76b479c820ce7950211c99b  # frozen: v4.5.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+        exclude: ^infra/
+      # infra/ holds CloudFormation templates whose !Ref/!GetAtt tags need a syntax-only parse.
+      - id: check-yaml
+        alias: check-yaml-infra
+        name: check yaml (infra, syntax only)
+        args: [--unsafe]
+        files: ^infra/
+      - id: check-added-large-files
+      - id: check-merge-conflict
+      - id: check-toml
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 4924b0e01e032fea073ad04a1c5cfa7e4add0afb  # frozen: v0.15.6
+    hooks:
+      - id: ruff-check
+      - id: ruff-format
+        args: [--check]
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: 4daa14b20c0f48f472528c2b5f5bca28a18a7ce0  # frozen: v1.7.1
+    hooks:
+      - id: mypy
+        files: ^(app|ingestion|scripts)/
+        additional_dependencies: [types-PyYAML==6.0.12.20261122, types-requests==2.33.0.20261030]
+        args: [--ignore-missing-imports]
+
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: 01886c8a910c64595c47f186ca1ffc0b77fa5458  # frozen: v1.5.0 (peeled commit of annotated tag)
+    hooks:
+      - id: detect-secrets
+        # No baseline file: known false positives are allowlisted inline with
+        # `# pragma: allowlist secret`. Avoids committing a baseline that scanners
+        # then flag as containing secrets. Pinned `rev:` SHAs are excluded by pattern
+        # because `pre-commit autoupdate` rewrites those lines.
+        args: ["--exclude-files", "uv\\.lock$", "--exclude-lines", '^\s*rev: \W?[0-9a-f]{40}\b']
+
+  - repo: https://github.com/PyCQA/bandit
+    rev: 92ae8b82fb422a639f0ed8d99e96cea769594e08  # frozen: 1.9.4
+    hooks:
+      # tests are excluded; scripts/ is included.
+      # Gate: medium+ severity findings fail the commit.
+      - id: bandit
+        args: ["-ll", "-r"]
+        files: ^(app|ingestion|scripts)/
+        exclude: ^tests/
+      # Report: all severities including LOW are printed (never silently
+      # dropped) but do not fail the commit; triage them via the evidence manifest.
+      - id: bandit
+        alias: bandit-report-low
+        name: bandit (report all severities incl. low)
+        args: ["--exit-zero", "-r"]
+        files: ^(app|ingestion|scripts)/
+        exclude: ^tests/
+        verbose: true
+
+  # Dependency-license gate. `language: system` so pip-licenses inspects the
+  # active project venv (all installed deps), not an isolated hook env. Requires
+  # pip-licenses on PATH — provided by the `dev` group (run via `uv run pre-commit`).
+  - repo: local
+    hooks:
+      - id: license-check
+        name: license-check (pip-licenses, deny copyleft)
+        # --partial-match: --fail-on does exact string matching, so bare tokens
+        # like "LGPL" never match real classifier strings ("GNU Library or
+        # Lesser General Public License (LGPL)") or SPDX expressions
+        # ("GPL-3.0-or-later"), letting copyleft deps silently pass.
+        # docutils is multi-licensed; this project uses it under BSD (see THIRD-PARTY-NOTICE.md).
+        entry: pip-licenses --partial-match --fail-on=GPL;AGPL;LGPL;GPLv2;GPLv3;SSPL --ignore-packages docutils
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # IaC security scanner. Scans exactly our infrastructure-as-code:
+      # Dockerfile, CI workflows, and infra/ deployment configs (excluding the
+      # generated CDK working tree). Runs in an isolated pre-commit env
+      # (additional_dependencies) because checkov pins cachetools<6, which
+      # conflicts with the project's aws-opentelemetry-distro (cachetools==6.x).
+      - id: checkov-iac
+        name: checkov (IaC security scan)
+        entry: checkov --quiet --compact
+          -f Dockerfile -f .github/workflows/lint.yml -f .gitlab-ci.yml
+          -d infra --skip-path infra/.mdaa_working
+        language: python
+        additional_dependencies: ["checkov==3.4.11"]
+        pass_filenames: false
+        always_run: true
+
+      # Dependency-vulnerability (SCA) scanner. Audits the production
+      # dependency closure (uv export --no-dev) against the PyPI advisory DB.
+      # -o pipefail: without it, a failing/empty `uv export` makes pip-audit
+      # silently scan zero requirements and pass. --frozen: audit the
+      # lock exactly as committed instead of silently re-resolving a stale one.
+      # CVE-2026-137940 (Pillow ImageMath) has no fixed release; drop the ignore once one ships.
+      # The ignore is safe only while nothing here calls PIL.ImageMath.
+      - id: pip-audit-sca
+        name: pip-audit (dependency vulnerability scan, production deps)
+        entry: bash -o pipefail -c 'uv export --frozen --no-dev --no-emit-project --no-hashes | pip-audit -r /dev/stdin --ignore-vuln CVE-2026-137940'
+        language: system
+        pass_filenames: false
+        always_run: true

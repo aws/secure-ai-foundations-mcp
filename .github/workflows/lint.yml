@@ -1,0 +1,48 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Lint
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# Least-privilege default token for all jobs (CKV2_GHA_1). Jobs that need more
+# should request it explicitly at the job level.
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11"]
+
+    steps:
+      # Pin third-party actions to a full commit SHA (mutable tags are repointable
+      # → supply-chain risk). Comment records the human-readable version.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      # Single lint step. pre-commit runs every static check in one command:
+      # ruff (lint + format), mypy, bandit (SAST), detect-secrets (secret scan),
+      # checkov (IaC), pip-audit (SCA/dependency-vulnerability), and the
+      # pip-licenses copyleft gate. Configured in .pre-commit-config.yaml.
+      - name: Run all linters via pre-commit
+        run: uv run pre-commit run -a --show-diff-on-failure
+
+      - name: Run tests
+        run: uv run pytest tests/ -v --cov=app --cov=ingestion

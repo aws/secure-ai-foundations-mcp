@@ -1,0 +1,740 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Amazon Bedrock model invocation logging + responsible-AI alerting for the
+# Secure AI Foundations MCP server.
+#
+# Model invocation logging has no native CloudFormation resource type — it is
+# an account/region-singleton setting exposed only via the
+# Put/Get/DeleteModelInvocationLoggingConfiguration Bedrock APIs — so this
+# stack manages it with a tiny Lambda-backed custom resource.
+#
+# Prerequisite: deploy infra/bedrock-guardrail.yaml FIRST in this
+# account/region — this stack imports its alarm SNS topic (so guardrail and
+# responsible-AI logging alerts land on one channel) via
+# Fn::ImportValue: MdaaMcpBedrockGuardrailAlarmTopicArn. `make deploy` deploys
+# both, in order, automatically.
+#
+# Deploy once per account/region:
+#
+#   aws cloudformation deploy \
+#     --template-file infra/bedrock-model-invocation-logging.yaml \
+#     --stack-name mdaa-mcp-bedrock-model-invocation-logging \
+#     --capabilities CAPABILITY_NAMED_IAM
+
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bedrock model invocation logging (CloudWatch Logs destination) + a
+  responsible-AI alarm on guardrail interventions observed in the invocation
+  log stream, for the Secure AI Foundations MCP server.
+
+Parameters:
+  # Bedrock usage alarm scoping/thresholds for the MCP runtime role.
+  RuntimeRoleNameFragment:
+    Type: String
+    Default: mdaa-mcp-server
+    Description: >-
+      Substring of the AgentCore runtime execution role name (as it appears in
+      the caller identity ARN of the invocation log, assumed-role/<name>/...).
+      Adjust if the deployment generates a different role name; verify against a real
+      invocation log record after first deploy.
+  RuntimeInvocationsPer5MinThreshold:
+    Type: Number
+    Default: 200
+    Description: Alarm when the runtime role makes at least this many Bedrock invocations in 5 minutes.
+  RuntimeTokensPer5MinThreshold:
+    Type: Number
+    Default: 500000
+    Description: Alarm when the runtime role consumes at least this many (input+output) Bedrock tokens in 5 minutes.
+  SqsVpcEndpointId:
+    Type: String
+    Default: ""
+    Description: >-
+      SQS interface VPC endpoint id (vpce-...) to exempt from
+      LoggingConfigFunctionDlq's queue policy, if this account ever
+      creates one. Left empty by default: LoggingConfigFunction is not
+      deployed inside a VPC (see its #checkov:skip=CKV_AWS_117 comment), so
+      there is no VPC endpoint for it to use yet, and an empty value never
+      matches any real aws:sourceVpce — the queue policy below denies every
+      caller except the one producer role regardless.
+
+Resources:
+  # ----------------------------------------------------------------------
+  # Destination: a CMK-encrypted CloudWatch Logs log group. Model invocation
+  # logs can carry prompt/response content (requirements text, generated IAM
+  # policies), so this is encrypted with a dedicated customer-managed key
+  # rather than the default AWS-managed encryption.
+  # ----------------------------------------------------------------------
+  BedrockInvocationLogKey:
+    Type: AWS::KMS::Key
+    # Retain the key (and its logged-invocation data, via the log
+    # group below) across stack delete/replace. Without this, a stack delete
+    # or a replacement update schedules this CMK for deletion, and anything
+    # it encrypted (the log group, the DLQ) becomes unreadable even though
+    # the log group's own 10-year retention implies it should survive.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: >-
+        CMK encrypting the Bedrock model invocation log group and its
+        Lambda custom-resource DLQ for the Secure AI Foundations MCP
+        server.
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        # IAM5: every statement below uses Resource: "*". That is the AWS-
+        # documented convention for a KMS key's own resource-based KeyPolicy
+        # (as distinct from an IAM identity-based policy): a key-policy
+        # statement is only ever evaluated in the context of the specific
+        # key it is attached to, so there is no broader KMS resource this
+        # could reach — "*" here cannot be narrowed to "this key only"
+        # because it already means exactly that. The breadth that actually
+        # matters is on the Action/Principal/Condition side, which each
+        # statement below scopes individually.
+        # Reference: https://docs.aws.amazon.com/kms/latest/developerguide/key-policies.html
+        Statement:
+          # Enumerated key-administration actions rather than "kms:*": the
+          # literal wildcard action is an admin-equivalent grant with no
+          # condition the scanner (correctly) treats as a standing risk even
+          # for AccountRootAdmin, so this lists exactly the standard CMK
+          # admin verb set instead.
+          - Sid: AccountRootAdmin
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Create*
+              - kms:Describe*
+              - kms:Enable*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Revoke*
+              - kms:Disable*
+              - kms:Get*
+              - kms:Delete*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: "*"
+          - Sid: AllowCloudWatchLogsForThisLogGroupOnly
+            Effect: Allow
+            Principal:
+              Service: !Sub "logs.${AWS::Region}.amazonaws.com"
+            Action:
+              # exact actions, no wildcards (CloudWatch Logs needs
+              # only these; GenerateDataKey* would also match
+              # GenerateDataKeyPair*/GenerateDataKeyWithoutPlaintext*).
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncryptFrom
+              - kms:ReEncryptTo
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              # Confused-deputy guard: aws:SourceAccount pins the calling
+              # CloudWatch Logs resource to this account, in addition to the
+              # existing EncryptionContext scoping to this exact log group.
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+              ArnEquals:
+                "kms:EncryptionContext:aws:logs:arn": !Sub
+                  - "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${LogGroupName}"
+                  - LogGroupName: /mdaa-mcp/bedrock/model-invocations
+          # AWS-0135: the DLQ below uses this CMK instead of the AWS-managed
+          # alias/aws/sqs key. SQS SSE-KMS authorizes the *caller* of
+          # SendMessage (here, the Lambda service acting as
+          # LoggingConfigFunctionRole when it delivers a failed invocation),
+          # not the SQS service principal — so this grants that one role
+          # kms:GenerateDataKey (the exact action SQS SSE-KMS needs for
+          # SendMessage; not the GenerateDataKey* wildcard, which also
+          # matches GenerateDataKeyPair*/GenerateDataKeyWithoutPlaintext*
+          # that this SQS-producer role never calls), scoped to only when
+          # it's going through SQS.
+          # Separation of duties: deliberately no kms:Decrypt here.
+          # This role only ever calls SendMessage (produce); nothing in this
+          # stack calls ReceiveMessage on this queue, so granting the
+          # decrypt/consume permission alongside the encrypt/produce one
+          # would be an unused, unnecessary grant rather than a matched
+          # produce+consume pair. Add kms:Decrypt only alongside an actual
+          # sqs:ReceiveMessage consumer, if one is ever introduced.
+          # Referenced by a constructed ARN (not !GetAtt) to avoid a
+          # circular dependency: this key's policy names the role, and the
+          # role's own identity policy names this key (below).
+          - Sid: AllowLoggingLambdaRoleToUseKeyViaSqsOnly
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mdaa-mcp-bedrock-invocation-logging-config"
+            Action:
+              - kms:GenerateDataKey
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "sqs.${AWS::Region}.amazonaws.com"
+
+  BedrockInvocationLogGroup:
+    Type: AWS::Logs::LogGroup
+    # Retain the log group (and its logged prompts/images) across
+    # stack delete/replace — the default for AWS::Logs::LogGroup is delete,
+    # which would otherwise discard this security-relevant audit evidence
+    # despite its 10-year retention setting below.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: /mdaa-mcp/bedrock/model-invocations
+      # Security-relevant audit evidence (feeds GuardrailInterventionFromLogsMetricFilter's
+      # responsible-AI alarm below) — held to the same 10-year floor as the
+      # dedicated security event stream in app/utils/logging_config.py.
+      RetentionInDays: 3653
+      KmsKeyId: !GetAtt BedrockInvocationLogKey.Arn
+
+  # Bedrock's own role for writing to the log group (distinct from the
+  # Lambda's execution role below).
+  BedrockInvocationLoggingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: mdaa-mcp-bedrock-invocation-logging
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: WriteToInvocationLogGroup
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PutLogEventsOnThisLogGroupOnly
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt BedrockInvocationLogGroup.Arn
+
+  # ----------------------------------------------------------------------
+  # Custom resource: Put/DeleteModelInvocationLoggingConfiguration has no
+  # CloudFormation resource type and no resource-level ARN to scope IAM to
+  # (it is a bare account/region setting — see "Resource types" in the AWS
+  # doc below, which lists these three actions as "*" only) — the wildcard
+  # on that one statement is a documented technical necessity, matching the
+  # IAM5 pattern already used for the runtime's workload-identity grant.
+  # Reference: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonbedrock.html
+  # ----------------------------------------------------------------------
+  LoggingConfigFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # Named explicitly (rather than CFN-generated) so BedrockInvocationLogKey's
+      # key policy above can reference this role by a constructed ARN without
+      # a circular !GetAtt dependency between the two resources.
+      RoleName: mdaa-mcp-bedrock-invocation-logging-config
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:mdaa-mcp-bedrock-invocation-logging-config"
+      Policies:
+        - PolicyName: ManageModelInvocationLoggingConfig
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Scoped to this function's own, statically-known
+              # log group (Lambda's auto-created /aws/lambda/<FunctionName>
+              # naming convention) rather than a /aws/lambda/* sibling-
+              # selecting wildcard spanning every function in the account.
+              - Sid: FunctionOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/mdaa-mcp-bedrock-invocation-logging-config:*"
+              - Sid: SendFailedInvocationsToOwnDlqOnly
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt LoggingConfigFunctionDlq.Arn
+              # No kms:Decrypt alongside this — see
+              # AllowLoggingLambdaRoleToUseKeyViaSqsOnly in
+              # BedrockInvocationLogKey's KeyPolicy for why.
+              - Sid: UseInvocationLogKeyViaSqsOnly
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                Resource: !GetAtt BedrockInvocationLogKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "sqs.${AWS::Region}.amazonaws.com"
+              - Sid: ModelInvocationLoggingConfigIsAccountSingleton
+                Effect: Allow
+                Action:
+                  - bedrock:PutModelInvocationLoggingConfiguration
+                  - bedrock:GetModelInvocationLoggingConfiguration
+                  - bedrock:DeleteModelInvocationLoggingConfiguration
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "aws:RequestedRegion": !Ref AWS::Region
+              - Sid: PassLoggingRoleToBedrockOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt BedrockInvocationLoggingRole.Arn
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": bedrock.amazonaws.com
+    # cdk-nag suppression (plain-CloudFormation form: cdk-nag reads this
+    # Metadata key the same way NagSuppressions.addResourceSuppressions()
+    # writes it for a CDK-synthesized resource — see
+    # https://github.com/cdklabs/cdk-nag#suppressing-a-rule). Granular
+    # per-Resource suppression, not a blanket one: only the log-group ARN's
+    # trailing wildcard below is suppressed, not the whole rule.
+    Metadata:
+      cdk_nag:
+        rules_to_suppress:
+          - id: AwsSolutions-IAM5
+            reason: >-
+              The trailing ":*" is standard CloudWatch Logs ARN syntax for
+              "every log stream in this log group" — log streams are minted
+              dynamically at runtime by Lambda/CloudWatch and cannot be
+              enumerated at template-authoring time, so no narrower Resource
+              value exists. The log group itself is a single, concrete,
+              deterministic resource
+              (/aws/lambda/mdaa-mcp-bedrock-invocation-logging-config) scoped
+              to this one function, not a wildcard spanning other log
+              groups or functions.
+            applies_to:
+              - "Resource::arn:<AWS::Partition>:logs:<AWS::Region>:<AWS::AccountId>:log-group:/aws/lambda/mdaa-mcp-bedrock-invocation-logging-config:*"
+
+  # DLQ for the custom-resource Lambda's failed (async) invocations.
+  #
+  # LoggingConfigFunctionDlqPolicy below (not this comment) is the
+  # control — it denies sqs:* to everyone except the one known producer role
+  # unless the caller comes through SqsVpcEndpointId. LoggingConfigFunction
+  # itself is deliberately NOT placed in a VPC (see its
+  # `#checkov:skip=CKV_AWS_117` comment above), so it is named as an explicit
+  # exception rather than required to use a VPC endpoint that doesn't exist
+  # for it.
+  #
+  # AWS-0135: encrypted with the same CMK as the log group (not the
+  # AWS-managed alias/aws/sqs key) — see BedrockInvocationLogKey's
+  # AllowLoggingLambdaRoleToUseKeyViaSqsOnly statement above and
+  # LoggingConfigFunctionRole's matching UseInvocationLogKeyViaSqsOnly grant.
+  #
+  LoggingConfigFunctionDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mdaa-mcp-bedrock-invocation-logging-config-dlq
+      KmsMasterKeyId: !GetAtt BedrockInvocationLogKey.Arn
+      MessageRetentionPeriod: 1209600 # 14 days
+    # AwsSolutions-SQS3 suppression (plain-CloudFormation form — see the
+    # IAM5 Metadata.cdk_nag suppression above for the mechanism). Not
+    # granular (this rule has no appliesTo sub-pattern), so no applies_to
+    # key is needed; the id alone suppresses it for this resource.
+    Metadata:
+      cdk_nag:
+        rules_to_suppress:
+          - id: AwsSolutions-SQS3
+            reason: >-
+              This queue IS a dead-letter queue — LoggingConfigFunction's
+              (see its DeadLetterConfig below). A message already in a DLQ
+              has nowhere further to be redriven to; chaining a second DLQ
+              behind this one would be a DLQ-of-a-DLQ with no further
+              failure path to detect or mitigate, providing no benefit.
+
+  # Deny every caller unless they either (a) are the one known
+  # producer role (LoggingConfigFunction's execution role, which is not in a
+  # VPC) or (b) come through SqsVpcEndpointId. With SqsVpcEndpointId left at
+  # its default empty value, (b) can never be satisfied by a real caller, so
+  # this denies everyone except (a) outright — a real resource-policy
+  # restriction, not a no-op. Supplying a real VPC endpoint id later would
+  # extend access to in-VPC consumers without widening it further.
+  LoggingConfigFunctionDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref LoggingConfigFunctionDlq
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyUnlessKnownProducerOrVpcEndpoint
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt LoggingConfigFunctionDlq.Arn
+            Condition:
+              StringNotEquals:
+                "aws:sourceVpce": !Ref SqsVpcEndpointId
+              ArnNotEquals:
+                "aws:PrincipalArn": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mdaa-mcp-bedrock-invocation-logging-config"
+          # AwsSolutions-SQS4: force TLS on every request to this queue.
+          - Sid: DenyRequestsWithoutSecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt LoggingConfigFunctionDlq.Arn
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  LoggingConfigFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: mdaa-mcp-bedrock-invocation-logging-config
+      # AwsSolutions-L1: latest available Lambda-supported Python runtime.
+      Runtime: python3.14
+      Handler: index.handler
+      Timeout: 60
+      # Deploy-time-only custom resource (invoked on stack create/update/
+      # delete, at most a few times a year) — no concurrency headroom needed.
+      ReservedConcurrentExecutions: 1
+      DeadLetterConfig:
+        TargetArn: !GetAtt LoggingConfigFunctionDlq.Arn
+      Role: !GetAtt LoggingConfigFunctionRole.Arn
+      # checkov:skip=CKV_AWS_117: this function only calls the Bedrock/IAM
+      # control-plane APIs (public AWS service endpoints) to flip an
+      # account-level setting; it handles no customer data and gains no
+      # security benefit from VPC placement, only the cost/complexity of a
+      # NAT gateway or additional VPC endpoints for a Lambda invoked a
+      # handful of times a year.
+      Code:
+        ZipFile: |
+          import json
+          import urllib.request
+
+          import boto3
+
+          bedrock = boto3.client("bedrock")
+
+
+          def _send(event, context, status, reason=""):
+              body = json.dumps(
+                  {
+                      "Status": status,
+                      "Reason": reason or "See CloudWatch Logs",
+                      "PhysicalResourceId": event.get("PhysicalResourceId")
+                      or "mdaa-mcp-model-invocation-logging-config",
+                      "StackId": event["StackId"],
+                      "RequestId": event["RequestId"],
+                      "LogicalResourceId": event["LogicalResourceId"],
+                  }
+              ).encode("utf-8")
+              req = urllib.request.Request(
+                  url=event["ResponseURL"],
+                  data=body,
+                  method="PUT",
+                  headers={"Content-Type": ""},
+              )
+              urllib.request.urlopen(req)  # nosec B310 - CFN-supplied presigned S3 URL
+
+
+          def _get_existing_log_group_name():
+              # Model invocation logging is an account/region singleton: at
+              # most one configuration exists at a time. Returns the
+              # cloudWatchConfig's logGroupName if a configuration currently
+              # exists, or None if none is configured.
+              try:
+                  current = bedrock.get_model_invocation_logging_configuration()
+              except bedrock.exceptions.ResourceNotFoundException:
+                  return None
+              logging_config = current.get("loggingConfig") or {}
+              cw_config = logging_config.get("cloudWatchConfig") or {}
+              return cw_config.get("logGroupName")
+
+
+          def handler(event, context):
+              try:
+                  props = event["ResourceProperties"]
+                  if event["RequestType"] in ("Create", "Update"):
+                      # This is a bare account/region singleton setting
+                      # with no CloudFormation-native drift detection. Read
+                      # before writing: if a configuration already exists and
+                      # points at a DIFFERENT log group than the one this
+                      # stack owns, some other stack/workload created it —
+                      # fail closed instead of silently overwriting someone
+                      # else's logging configuration. (On a genuine Update of
+                      # this same stack, the existing logGroupName will match
+                      # LogGroupName below, so this proceeds normally.)
+                      existing_log_group = _get_existing_log_group_name()
+                      if existing_log_group is not None and existing_log_group != props["LogGroupName"]:
+                          raise RuntimeError(
+                              "Bedrock model invocation logging is already configured for "
+                              f"log group {existing_log_group!r}, which this stack does not "
+                              f"own (expected {props['LogGroupName']!r}). Refusing to "
+                              "overwrite another stack's/workload's logging configuration. "
+                              "Remove the foreign configuration or adopt it manually before "
+                              "retrying."
+                          )
+                      bedrock.put_model_invocation_logging_configuration(
+                          loggingConfig={
+                              "cloudWatchConfig": {
+                                  "logGroupName": props["LogGroupName"],
+                                  "roleArn": props["RoleArn"],
+                              },
+                              # Scoped to what this app actually sends: text
+                              # prompts/completions and architecture-diagram
+                              # images. No embedding calls are made.
+                              "textDataDeliveryEnabled": True,
+                              "imageDataDeliveryEnabled": True,
+                              "embeddingDataDeliveryEnabled": False,
+                          }
+                      )
+                  elif event["RequestType"] == "Delete":
+                      # Only delete the account/region-singleton
+                      # configuration if it still points at the log group
+                      # THIS stack created. If it has since been repointed at
+                      # a different log group (another stack/workload took
+                      # over, or this stack's own resource was replaced),
+                      # deleting it would silently disable someone else's
+                      # Bedrock logging. CFN gives a Delete event the same
+                      # ResourceProperties the resource last had, so
+                      # props["LogGroupName"] is this stack's own value.
+                      existing_log_group = _get_existing_log_group_name()
+                      if existing_log_group is None:
+                          pass
+                      elif existing_log_group != props.get("LogGroupName"):
+                          print(
+                              "WARNING: skipping delete of Bedrock model invocation logging "
+                              f"configuration: it now points at log group "
+                              f"{existing_log_group!r}, not this stack's "
+                              f"{props.get('LogGroupName')!r}. Leaving it in place."
+                          )
+                      else:
+                          bedrock.delete_model_invocation_logging_configuration()
+                  _send(event, context, "SUCCESS")
+              except Exception as exc:  # noqa: BLE001 - must always signal CFN
+                  _send(event, context, "FAILED", reason=str(exc))
+
+  LoggingConfigCustomResource:
+    Type: Custom::BedrockModelInvocationLoggingConfig
+    Properties:
+      ServiceToken: !GetAtt LoggingConfigFunction.Arn
+      LogGroupName: !Ref BedrockInvocationLogGroup
+      RoleArn: !GetAtt BedrockInvocationLoggingRole.Arn
+
+  # ----------------------------------------------------------------------
+  # Responsible-AI alerting on the invocation log stream itself: Bedrock
+  # writes a top-level `guardrailAction` field ("INTERVENED"/"NONE") into
+  # each logged invocation when a guardrail is applied. This is independent
+  # corroboration of (and shares the same alert channel as) the
+  # GuardrailInterventionAlarm in infra/bedrock-guardrail.yaml, which alarms
+  # on the AWS/Bedrock/Guardrails CloudWatch metric directly.
+  # ----------------------------------------------------------------------
+  GuardrailInterventionFromLogsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BedrockInvocationLogGroup
+      FilterPattern: '{ $.guardrailAction = "INTERVENED" }'
+      MetricTransformations:
+        - MetricName: GuardrailInterventionsFromInvocationLogs
+          MetricNamespace: MDAA/Bedrock/ResponsibleAI
+          MetricValue: "1"
+          DefaultValue: 0
+
+  GuardrailInterventionFromLogsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mdaa-mcp-guardrail-intervention-from-invocation-logs
+      AlarmDescription: >-
+        Fires when a logged Bedrock model invocation for the Secure AI Foundations
+        MCP recorded a guardrail intervention
+        (responsible-AI policy enforcement triggered).
+      Namespace: MDAA/Bedrock/ResponsibleAI
+      MetricName: GuardrailInterventionsFromInvocationLogs
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !ImportValue MdaaMcpBedrockGuardrailAlarmTopicArn
+
+  # ----------------------------------------------------------------------
+  # Bedrock invocation-volume and token-consumption alarms scoped to
+  # the MCP runtime role. AWS/Bedrock metrics are per ModelId (not per
+  # caller), so these are derived from the invocation log stream by caller
+  # identity (identity.arn contains the runtime role name). Detects abuse,
+  # runaway loops or cost spikes from the runtime identity.
+  # ----------------------------------------------------------------------
+  RuntimeInvocationsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BedrockInvocationLogGroup
+      FilterPattern: !Sub '{ $.identity.arn = "*${RuntimeRoleNameFragment}*" }'
+      MetricTransformations:
+        - MetricName: RuntimeRoleBedrockInvocations
+          MetricNamespace: MDAA/Bedrock/Usage
+          MetricValue: "1"
+          DefaultValue: 0
+
+  RuntimeInputTokensMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BedrockInvocationLogGroup
+      FilterPattern: !Sub '{ $.identity.arn = "*${RuntimeRoleNameFragment}*" && $.input.inputTokenCount = * }'
+      MetricTransformations:
+        - MetricName: RuntimeRoleBedrockInputTokens
+          MetricNamespace: MDAA/Bedrock/Usage
+          MetricValue: $.input.inputTokenCount
+          DefaultValue: 0
+
+  RuntimeOutputTokensMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref BedrockInvocationLogGroup
+      FilterPattern: !Sub '{ $.identity.arn = "*${RuntimeRoleNameFragment}*" && $.output.outputTokenCount = * }'
+      MetricTransformations:
+        - MetricName: RuntimeRoleBedrockOutputTokens
+          MetricNamespace: MDAA/Bedrock/Usage
+          MetricValue: $.output.outputTokenCount
+          DefaultValue: 0
+
+  RuntimeInvocationRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mdaa-mcp-runtime-bedrock-invocation-rate
+      AlarmDescription: >-
+        Fires when the MCP runtime role's Bedrock invocation count in 5
+        minutes meets or exceeds RuntimeInvocationsPer5MinThreshold.
+      Namespace: MDAA/Bedrock/Usage
+      MetricName: RuntimeRoleBedrockInvocations
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref RuntimeInvocationsPer5MinThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !ImportValue MdaaMcpBedrockGuardrailAlarmTopicArn
+
+  RuntimeTokenUsageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mdaa-mcp-runtime-bedrock-token-usage
+      AlarmDescription: >-
+        Fires when the MCP runtime role's combined Bedrock input+output token
+        consumption in 5 minutes meets or exceeds RuntimeTokensPer5MinThreshold.
+      Metrics:
+        - Id: total
+          Expression: in + out
+          Label: RuntimeRoleBedrockTotalTokens
+          ReturnData: true
+        - Id: in
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: MDAA/Bedrock/Usage
+              MetricName: RuntimeRoleBedrockInputTokens
+            Period: 300
+            Stat: Sum
+        - Id: out
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: MDAA/Bedrock/Usage
+              MetricName: RuntimeRoleBedrockOutputTokens
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: !Ref RuntimeTokensPer5MinThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !ImportValue MdaaMcpBedrockGuardrailAlarmTopicArn
+
+  # ----------------------------------------------------------------------
+  # Owner-monitored alarm on the one Lambda function this stack
+  # provisions, so a broken custom resource (and therefore a broken logging
+  # pipeline) doesn't fail silently.
+  # ----------------------------------------------------------------------
+  LoggingConfigFunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: mdaa-mcp-bedrock-invocation-logging-config-errors
+      AlarmDescription: >-
+        Fires when the Bedrock model-invocation-logging custom resource
+        Lambda errors (logging configuration may be missing or stale).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LoggingConfigFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !ImportValue MdaaMcpBedrockGuardrailAlarmTopicArn
+
+  # ----------------------------------------------------------------------
+  # Alert on native aws.kms lifecycle events (key disabled, deletion
+  # scheduled/cancelled, rotation disabled) for the CMK encrypting the
+  # invocation log group, delivered via CloudTrail-sourced EventBridge
+  # management events (no dedicated trail resource needed — these are
+  # account default-event-bus management events). Scoped to the four
+  # lifecycle actions whose CloudTrail requestParameters carry `keyId`
+  # (DeleteAlias does not, so it is intentionally not included here — an
+  # alias change alone doesn't affect this key's availability). EventBridge
+  # publishing to the SNS target requires an explicit resource policy on the
+  # topic; that policy lives in infra/bedrock-guardrail.yaml, which owns the
+  # topic (see GuardrailAlarmTopicPolicy there).
+  # ----------------------------------------------------------------------
+  BedrockInvocationLogKeyLifecycleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: mdaa-mcp-bedrock-invocation-log-key-lifecycle
+      Description: >-
+        Alerts on lifecycle changes to the CMK encrypting Bedrock model
+        invocation logs for the Secure AI Foundations MCP.
+      EventPattern:
+        source:
+          - aws.kms
+        "detail-type":
+          - "AWS API Call via CloudTrail"
+        detail:
+          eventSource:
+            - kms.amazonaws.com
+          eventName:
+            - DisableKey
+            - ScheduleKeyDeletion
+            - CancelKeyDeletion
+            - DisableKeyRotation
+          requestParameters:
+            keyId:
+              - !GetAtt BedrockInvocationLogKey.Arn
+              - !Ref BedrockInvocationLogKey
+      State: ENABLED
+      Targets:
+        - Id: NotifyGuardrailAlarmTopic
+          Arn: !ImportValue MdaaMcpBedrockGuardrailAlarmTopicArn
+
+  # No TopicPolicy here granting EventBridge publish access: a topic has
+  # exactly one resource policy, and infra/bedrock-guardrail.yaml — which
+  # owns and creates GuardrailAlarmTopic — already grants
+  # events.amazonaws.com account-scoped publish access for exactly this
+  # purpose (see GuardrailAlarmTopicPolicy there). Adding a second
+  # TopicPolicy here would overwrite/fight with that one.
+
+Outputs:
+  LogGroupName:
+    Description: CloudWatch Logs log group receiving Bedrock model invocation logs.
+    Value: !Ref BedrockInvocationLogGroup
+  LogGroupArn:
+    Description: ARN of the model invocation log group.
+    Value: !GetAtt BedrockInvocationLogGroup.Arn
